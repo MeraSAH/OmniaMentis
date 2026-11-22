@@ -1950,3 +1950,62 @@ class TestSlashAndSensitiveData:
         app._account_rate.clear()
         assert c.delete("/api/account", json={"password": "ClaveSegura#2026"}).status_code == 200
         assert os.listdir(store._photos_dir) == []
+
+
+class TestVerificationStoreBuild:
+    """_build_verification_store: sin clave no hay verificación (Corporal cerrado); con clave, todo cifrado."""
+
+    @pytest.fixture
+    def paths(self, flask_app, monkeypatch, tmp_path):
+        monkeypatch.setattr(flask_app, "VERIFICATION_DB", tmp_path / "v.db")
+        monkeypatch.setattr(flask_app, "VERIFICATION_DIR", tmp_path / "vf")
+        monkeypatch.setattr(flask_app, "PROGRESS_PHOTOS_DIR", tmp_path / "pp")
+        monkeypatch.delenv("OMNIA_IMAGE_KEY", raising=False)
+        monkeypatch.delenv("OMNIA_IMAGE_KEY_OLD", raising=False)
+        return flask_app, monkeypatch, tmp_path
+
+    def test_missing_key_refuses_with_actionable_message(self, paths):
+        app, mp, tmp = paths
+        with pytest.raises(RuntimeError, match="generar_clave_imagenes"):
+            app._build_verification_store()
+        assert not (tmp / "vf").exists()                    # no se crea nada sin clave
+
+    @pytest.mark.parametrize("bad", ["basura!!", "YWJj"])
+    def test_invalid_key_refuses(self, paths, bad):
+        app, mp, _ = paths
+        mp.setenv("OMNIA_IMAGE_KEY", bad)
+        with pytest.raises(Exception):
+            app._build_verification_store()
+
+    def test_with_key_store_is_encrypted_and_migrates_old_plain_files(self, paths):
+        from core.storage.blob_store import generate_key
+        app, mp, tmp = paths
+        (tmp / "vf").mkdir()
+        legacy = "c" * 32 + ".png"
+        (tmp / "vf" / legacy).write_bytes(_PNG)                 # imagen que quedó sin cifrar
+        mp.setenv("OMNIA_IMAGE_KEY", generate_key())
+        store = app._build_verification_store()
+        assert store.encrypted is True
+        assert (tmp / "vf" / legacy).read_bytes()[:4] == b"OMB1"
+
+    def test_old_keys_are_accepted(self, paths):
+        from core.storage.blob_store import generate_key
+        app, mp, _ = paths
+        mp.setenv("OMNIA_IMAGE_KEY", generate_key())
+        mp.setenv("OMNIA_IMAGE_KEY_OLD", generate_key() + "," + generate_key())
+        assert app._build_verification_store().encrypted is True
+
+    def test_without_store_the_api_is_closed_not_open(self, flask_app):
+        old = flask_app._shared.get("verification")
+        flask_app._shared["verification"] = None
+        flask_app._account_rate.clear()
+        flask_app._rate_data.clear()
+        try:
+            c = _authed(flask_app)
+            r = c.get("/api/corporal/verification")
+            assert r.status_code == 503 and r.get_json()["error"] == "verification_unavailable"
+            assert post_chat(c, _CORPORAL_MSG).get_json()["auth_required"] is True
+        finally:
+            flask_app._shared["verification"] = old
+            flask_app._account_rate.clear()
+            flask_app._rate_data.clear()

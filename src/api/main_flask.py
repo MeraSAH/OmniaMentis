@@ -194,6 +194,14 @@
 
 import sys
 import os
+
+# Consola de Windows (cp1252): los mensajes llevan emojis y tildes, y sin esto print() lanza
+# UnicodeEncodeError y el servidor NO arranca. Se fuerza UTF-8 (sin romper si la salida no lo permite).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 import json
 import time
 import uuid
@@ -250,6 +258,7 @@ from router import slash as slash_cmd
 from core.verification.verification import (VerificationStore, VerificationError, CONSENT_TEXT_VERSION,
                                             MAX_IMAGE_BYTES, DOCS_CONSENT_VERSION, PHOTOS_CONSENT_VERSION,
                                             MAX_PHOTOS, REQUIRED as _VERIF_REQUIRED)
+from core.storage.blob_store import EncryptedFileBlobStore, BlobStoreError, parse_key
 from core.health import intimate as _intimate
 from core.health.nutrition import InvalidMeasure as _InvalidMeasure
 from router.policy import MODULE_MIN_AGE_BAND, module_allowed
@@ -269,7 +278,8 @@ DATA_ROOT = Path(os.environ.get("OMNIA_DATA_DIR", PROJECT_ROOT / "data"))
 USERS_DIR = DATA_ROOT / "users"
 ACCOUNTS_DB = DATA_ROOT / "accounts.db"
 VERIFICATION_DB = DATA_ROOT / "verification.db"
-VERIFICATION_DIR = DATA_ROOT / "verification_files"   # imágenes de verificación (se borran solas)
+VERIFICATION_DIR = DATA_ROOT / "verification_files"   # imágenes de verificación (cifradas; se borran solas)
+PROGRESS_PHOTOS_DIR = DATA_ROOT / "progress_photos"   # fotos de progreso (cifradas; solo su dueña/o)
 USERS_DIR.mkdir(parents=True, exist_ok=True)
 
 # ==================== FLASK APP ====================
@@ -1062,6 +1072,24 @@ def _get_phase(consciousness: float) -> int:
 PHASE_2_CONSCIOUSNESS_THRESHOLD = 0.15
 
 
+def _build_verification_store() -> VerificationStore:
+    """Almacén de verificación con las imágenes CIFRADAS (AES-256-GCM). Sin OMNIA_IMAGE_KEY no se crea: guardar
+    cédulas y fotos sin cifrar no es una opción (Corporal queda cerrado). Cifra además lo que hubiera quedado
+    sin cifrar de versiones anteriores."""
+    key_text = os.environ.get("OMNIA_IMAGE_KEY", "").strip()
+    if not key_text:
+        raise RuntimeError("falta OMNIA_IMAGE_KEY en .env. Genera la clave con: python scripts/generar_clave_imagenes.py")
+    key = parse_key(key_text)
+    old = [parse_key(k) for k in os.environ.get("OMNIA_IMAGE_KEY_OLD", "").split(",") if k.strip()]
+    blobs = EncryptedFileBlobStore(str(VERIFICATION_DIR), key, old)
+    photo_blobs = EncryptedFileBlobStore(str(PROGRESS_PHOTOS_DIR), key, old)
+    moved = blobs.migrate_plaintext() + photo_blobs.migrate_plaintext()
+    if moved:
+        logger.info(f"🔐 {moved} imagen(es) antiguas sin cifrar fueron cifradas")
+    return VerificationStore(str(VERIFICATION_DB), str(VERIFICATION_DIR), str(PROGRESS_PHOTOS_DIR),
+                             blobs=blobs, photo_blobs=photo_blobs)
+
+
 def _dev_emails() -> frozenset:
     """Correos con permiso para los comandos «/» (OMNIA_DEV_EMAILS, separados por coma). Vacío = nadie."""
     raw = os.environ.get("OMNIA_DEV_EMAILS", "")
@@ -1116,11 +1144,11 @@ def initialize_shared() -> None:
     # Verificación de adultos para Corporal (2026-11-15). Si falla, Corporal queda CERRADO (fail-closed).
     _shared["verification"] = None
     try:
-        _shared["verification"] = VerificationStore(str(VERIFICATION_DB), str(VERIFICATION_DIR))
+        _shared["verification"] = _build_verification_store()
         _shared["verification"].purge_due()
-        logger.info("✅ Verificación de Corporal lista")
+        logger.info("✅ Verificación de Corporal lista (imágenes cifradas)")
     except Exception as e:
-        logger.error(f"❌ No se pudo abrir la verificación de Corporal: {e}. Corporal queda cerrado.")
+        logger.error(f"❌ Corporal queda CERRADO: {e}")
     set_auth_checker(_corporal_auth_checker)
 
     ollama_url = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")

@@ -26,6 +26,8 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
+from core.storage.blob_store import BlobStoreError, PlainFileBlobStore
+
 TIERS = ("adult", "adult_student")
 MIN_AGE = 18
 STUDENT_MAX_AGE = 25
@@ -162,13 +164,18 @@ def strip_image_metadata(data: bytes) -> Tuple[bytes, str]:
 
 
 class VerificationStore:
-    def __init__(self, db_path: str, files_dir: str, photos_dir: Optional[str] = None):
+    def __init__(self, db_path: str, files_dir: str, photos_dir: Optional[str] = None,
+                 blobs=None, photo_blobs=None):
+        """blobs / photo_blobs: almacenes de archivos (core/storage/blob_store.py) con put/get/delete. Si no se dan,
+        se usan archivos SIN cifrar (solo pruebas); la aplicación real pasa EncryptedFileBlobStore."""
         self._db_path = db_path
         self._dir = files_dir
         self._photos_dir = photos_dir or os.path.join(os.path.dirname(os.path.abspath(files_dir)), "progress_photos")
         self._lock = threading.Lock()
         os.makedirs(files_dir, mode=0o700, exist_ok=True)
         os.makedirs(self._photos_dir, mode=0o700, exist_ok=True)
+        self._blobs = blobs if blobs is not None else PlainFileBlobStore(files_dir)
+        self._photo_blobs = photo_blobs if photo_blobs is not None else PlainFileBlobStore(self._photos_dir)
         d = os.path.dirname(os.path.abspath(db_path))
         os.makedirs(d, exist_ok=True)
         with self._conn() as c:
@@ -189,6 +196,10 @@ class VerificationStore:
             c.execute("""CREATE TABLE IF NOT EXISTS consents(
                 account_id TEXT NOT NULL, kind TEXT NOT NULL, text_version TEXT NOT NULL, granted_at TEXT NOT NULL,
                 PRIMARY KEY(account_id, kind))""")
+
+    @property
+    def encrypted(self) -> bool:
+        return bool(getattr(self._blobs, "encrypted", False) and getattr(self._photo_blobs, "encrypted", False))
 
     def _conn(self):
         c = sqlite3.connect(self._db_path, timeout=10)
@@ -245,17 +256,14 @@ class VerificationStore:
             try:
                 for kind, data, ext in checked:
                     fname = secrets.token_hex(16) + "." + ext
-                    path = os.path.join(self._dir, fname)
-                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(data)
-                    written.append(path)
+                    self._blobs.put(fname, data)
+                    written.append(fname)
                     c.execute("INSERT INTO vimages(vid,kind,fname,ext) VALUES(?,?,?,?)", (vid, kind, fname, ext))
             except Exception:
-                for p in written:
+                for fname in written:
                     try:
-                        os.remove(p)
-                    except OSError:
+                        self._blobs.delete(fname)
+                    except Exception:
                         pass
                 raise
         return vid
@@ -274,8 +282,10 @@ class VerificationStore:
                             "WHERE i.vid=? AND i.kind=? AND v.images_purged=0", (vid, kind)).fetchone()
         if not row:
             raise VerificationError("Imagen no disponible.")
-        with open(os.path.join(self._dir, row["fname"]), "rb") as f:
-            return f.read(), row["ext"]
+        try:
+            return self._blobs.get(row["fname"]), row["ext"]
+        except BlobStoreError:
+            raise VerificationError("Imagen no disponible.")
 
     def approve(self, vid: int, reviewer: str, now: Optional[datetime] = None) -> None:
         now = _utc(now)
@@ -315,11 +325,8 @@ class VerificationStore:
                             (_iso(now),)).fetchall()
             for v in due:
                 for img in c.execute("SELECT fname FROM vimages WHERE vid=?", (v["id"],)).fetchall():
-                    try:
-                        os.remove(os.path.join(self._dir, img["fname"]))
+                    if self._blobs.delete(img["fname"]):
                         removed += 1
-                    except FileNotFoundError:
-                        pass
                 c.execute("DELETE FROM vimages WHERE vid=?", (v["id"],))
                 c.execute("UPDATE verifications SET images_purged=1 WHERE id=?", (v["id"],))
         return removed
@@ -331,20 +338,14 @@ class VerificationStore:
         with self._lock, self._conn() as c:
             for v in c.execute("SELECT id FROM verifications WHERE account_id=?", (account_id,)).fetchall():
                 for img in c.execute("SELECT fname FROM vimages WHERE vid=?", (v["id"],)).fetchall():
-                    try:
-                        os.remove(os.path.join(self._dir, img["fname"]))
+                    if self._blobs.delete(img["fname"]):
                         removed += 1
-                    except FileNotFoundError:
-                        pass
                 c.execute("DELETE FROM vimages WHERE vid=?", (v["id"],))
             c.execute("DELETE FROM verifications WHERE account_id=?", (account_id,))
             c.execute("DELETE FROM consents WHERE account_id=?", (account_id,))
             for ph in c.execute("SELECT fname FROM photos WHERE account_id=?", (account_id,)).fetchall():
-                try:
-                    os.remove(os.path.join(self._photos_dir, ph["fname"]))
+                if self._photo_blobs.delete(ph["fname"]):
                     removed += 1
-                except FileNotFoundError:
-                    pass
             c.execute("DELETE FROM photos WHERE account_id=?", (account_id,))
         return removed
 
@@ -416,15 +417,12 @@ class VerificationStore:
             if n >= MAX_PHOTOS:
                 raise VerificationError(f"Máximo {MAX_PHOTOS} fotos. Borra alguna para agregar otra.")
             fname = secrets.token_hex(16) + "." + ext
-            path = os.path.join(self._photos_dir, fname)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(clean)
+            self._photo_blobs.put(fname, clean)
             try:
                 cur = c.execute("INSERT INTO photos(account_id,fname,ext,note,created_at) VALUES(?,?,?,?,?)",
                                 (account_id, fname, ext, note, _iso(_utc(now))))
             except Exception:
-                os.remove(path)
+                self._photo_blobs.delete(fname)
                 raise
         return cur.lastrowid
 
@@ -441,17 +439,16 @@ class VerificationStore:
                             (photo_id, account_id)).fetchone()
         if not row:
             raise VerificationError("Foto no encontrada.")
-        with open(os.path.join(self._photos_dir, row["fname"]), "rb") as f:
-            return f.read(), row["ext"]
+        try:
+            return self._photo_blobs.get(row["fname"]), row["ext"]
+        except BlobStoreError:
+            raise VerificationError("Foto no encontrada.")
 
     def delete_photo(self, account_id: str, photo_id: int) -> bool:
         with self._lock, self._conn() as c:
             row = c.execute("SELECT fname FROM photos WHERE id=? AND account_id=?", (photo_id, account_id)).fetchone()
             if not row:
                 return False
-            try:
-                os.remove(os.path.join(self._photos_dir, row["fname"]))
-            except FileNotFoundError:
-                pass
+            self._photo_blobs.delete(row["fname"])
             c.execute("DELETE FROM photos WHERE id=?", (photo_id,))
         return True

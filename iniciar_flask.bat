@@ -42,6 +42,9 @@ echo.
 echo   Ctrl+C para detener
 echo.
 
+chcp 65001 >nul
+set PYTHONUTF8=1
+set PYTHONIOENCODING=utf-8
 python src\api\main_flask.py
 
 pause

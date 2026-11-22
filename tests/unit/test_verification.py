@@ -393,3 +393,76 @@ class TestProgressPhotos:
         assert ok.has_consent("a", "progress_photos", T0) is True
         assert ok.has_consent("a", "intimate_measure", T0) is False
         assert ok.has_consent("a", "otra", T0) is False and ok.has_consent("zz", "progress_photos", T0) is False
+
+
+# ---------------------------------------------------------------------------
+# Con imágenes cifradas (así corre la aplicación real)
+# ---------------------------------------------------------------------------
+from core.storage.blob_store import EncryptedFileBlobStore
+
+_KEY = bytes(range(32))
+
+
+@pytest.fixture
+def evs(tmp_path):
+    d, p = str(tmp_path / "files"), str(tmp_path / "photos")
+    return VerificationStore(str(tmp_path / "v.db"), d, p, blobs=EncryptedFileBlobStore(d, _KEY),
+                             photo_blobs=EncryptedFileBlobStore(p, _KEY))
+
+
+class TestEncryptedStore:
+    def test_flag_and_default_is_unencrypted(self, evs, vs):
+        assert evs.encrypted is True and vs.encrypted is False
+
+    def test_verification_images_roundtrip_but_are_ciphertext_on_disk(self, evs):
+        vid = evs.submit("a", "adult", date(1990, 1, 1), ADULT_IMGS, T0)
+        assert evs.read_image(vid, "id_doc") == (JPG, "jpg") and evs.read_image(vid, "face") == (PNG, "png")
+        for f in os.listdir(evs._dir):
+            raw = open(os.path.join(evs._dir, f), "rb").read()
+            assert raw[:4] == b"OMB1" and JPG not in raw and PNG not in raw
+        evs.approve(vid, "s", T0)
+        assert evs.purge_due(T0 + timedelta(hours=24)) == 2 and os.listdir(evs._dir) == []
+
+    def test_progress_photos_roundtrip_and_ciphertext(self, evs):
+        vid = evs.submit("a", "adult", date(1990, 1, 1), ADULT_IMGS, T0)
+        evs.approve(vid, "s", T0)
+        evs.grant_consent("a", "progress_photos", PHOTOS_CONSENT_VERSION, T0)
+        pid = evs.add_photo("a", real_jpeg(), "x", T0)
+        assert evs.read_photo("a", pid) == (real_jpeg(with_meta=False), "jpg")
+        raw = open(os.path.join(evs._photos_dir, os.listdir(evs._photos_dir)[0]), "rb").read()
+        assert raw[:4] == b"OMB1" and b"JFIF" not in raw
+        assert evs.delete_account_data("a") == 3
+        assert os.listdir(evs._photos_dir) == [] and os.listdir(evs._dir) == []
+
+    def test_wrong_key_means_image_unavailable_not_a_crash(self, evs, tmp_path):
+        vid = evs.submit("a", "adult", date(1990, 1, 1), ADULT_IMGS, T0)
+        d = str(tmp_path / "files")
+        other = VerificationStore(str(tmp_path / "v.db"), d, str(tmp_path / "photos"),
+                                  blobs=EncryptedFileBlobStore(d, bytes(range(32, 64))),
+                                  photo_blobs=EncryptedFileBlobStore(str(tmp_path / "photos"), bytes(range(32, 64))))
+        with pytest.raises(VerificationError, match="no disponible"):
+            other.read_image(vid, "face")
+
+    def test_failed_insert_does_not_leave_orphan_encrypted_files(self, evs, monkeypatch):
+        import sqlite3
+        orig = evs._conn
+
+        class Boom:
+            def __init__(self, real):
+                self.real = real
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self.real.__exit__(*a)
+
+            def execute(self, sql, *a):
+                if sql.startswith("INSERT INTO vimages"):
+                    raise sqlite3.OperationalError("falla")
+                return self.real.execute(sql, *a)
+
+        monkeypatch.setattr(evs, "_conn", lambda: Boom(orig()))
+        with pytest.raises(sqlite3.OperationalError):
+            evs.submit("a", "adult", date(1990, 1, 1), ADULT_IMGS, T0)
+        assert os.listdir(evs._dir) == []

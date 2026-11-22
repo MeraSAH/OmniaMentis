@@ -54,4 +54,35 @@ Permite entregar un mensaje a un módulo concreto sin pasar por la puntuación d
 - Estos mensajes no se guardan en el historial de la conversación, ni en el eco, ni en el registro de investigación.
 
 ## Pendiente
-Revisión legal por un abogado (a cargo del dueño). Cifrado en reposo de las imágenes, si se quiere.
+Revisión legal por un abogado (a cargo del dueño). (Hecho) Cifrado en reposo: ver sección «Cifrado de imágenes».
+
+
+## Cifrado de imágenes (en reposo)
+
+Las fotos de verificación y las fotos de progreso se guardan cifradas con AES-256-GCM
+(un archivo = un cifrado; cabecera `OMB1` + id de clave + nonce; el nombre del archivo va
+autenticado, así que un archivo renombrado o alterado no se abre).
+
+**Configuración**
+1. `pip install cryptography`
+2. `python scripts/generar_clave_imagenes.py` y pegar la línea `OMNIA_IMAGE_KEY=...` en `.env`.
+3. **Guarda una copia de la clave fuera de este equipo.** Sin ella las imágenes no se pueden recuperar.
+4. Sin clave, la verificación Corporal queda cerrada (503) — nunca se guarda en claro.
+
+**Rotación**: genera una clave nueva, ponla en `OMNIA_IMAGE_KEY` y mueve la anterior a
+`OMNIA_IMAGE_KEY_OLD` (varias separadas por coma). Las imágenes antiguas se siguen leyendo.
+Los archivos que hubieran quedado sin cifrar se cifran solos al arrancar.
+
+**Respaldos**: excluye `.env` del mismo respaldo que `data/`; si van juntos, el cifrado no protege nada.
+
+## Diseño futuro: base de datos y moderación por el administrador
+
+El acceso a las imágenes pasa por la interfaz `BlobStore` (`put/get/delete/exists/names`)
+en `src/core/storage/blob_store.py`, de modo que se puede sustituir por una base de datos
+o almacenamiento remoto sin tocar el resto. Para que el administrador pueda descartar
+imágenes inadecuadas:
+- Subir `PHOTOS_CONSENT_VERSION` (obliga a re-consentir con el nuevo texto que declara la revisión).
+- Ruta solo-local en el panel Fons para listar/descartar fotos de progreso, con evento de auditoría.
+- El usuario conserva siempre el derecho de ver y borrar las suyas.
+- Actualizar el Anexo A de `legal/privacidad.html`.
+Hasta hacerlo, las fotos de progreso son privadas del usuario y el administrador NO puede verlas.

@@ -115,6 +115,8 @@ def build_env(root: Path, port: int, base: Mapping[str, str]) -> dict:
         "SERVE_DASHBOARD": "true",
         "PYTHONPATH": src + (os.pathsep + base["PYTHONPATH"] if base.get("PYTHONPATH") else ""),
         "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
     })
     return env
 
