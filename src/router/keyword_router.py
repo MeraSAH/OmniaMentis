@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Type
 
 from .modules.base_module import OmniaModule, OmniaContext, ModuleResponse
+from .policy import MODULE_MIN_AGE_BAND, module_allowed
 from .modules.nutrivida import NutriVidaModule
 from .modules.omnia_athletics import OmniaAthleticsModule
 from .modules.corporal_verified import CorporalVerifiedModule
@@ -107,6 +108,9 @@ class RoutingResult:
     module_response: Optional[ModuleResponse]
     scores: dict
     auth_required_but_missing: bool = False
+    # Nombre del modulo que habria atendido el mensaje pero NO esta permitido
+    # para el rango de edad de la cuenta. should_route=False en ese caso.
+    age_restricted_module: Optional[str] = None
 
 
 class KeywordRouter:
@@ -141,6 +145,8 @@ class KeywordRouter:
         """
         self.threshold = threshold
         self.auth_checker = auth_checker
+        # Copia por instancia de la politica de edad (router/policy.py).
+        self.policy = dict(MODULE_MIN_AGE_BAND)
         self.modules: List[OmniaModule] = [cls() for cls in MODULE_REGISTRY]
 
     def route(self, message: str, context: OmniaContext) -> RoutingResult:
@@ -178,6 +184,19 @@ class KeywordRouter:
                 scores=scores,
             )
 
+        # GATE DE EDAD — el motor decide quien puede usar cada modulo (los
+        # modulos no deciden nada). Va ANTES del gate de autorizacion elevada
+        # y ANTES de handle(). Modulo sin regla o rango desconocido = denegado.
+        # Si el mejor modulo esta restringido NO se reencamina a otro de menor
+        # puntaje: se informa la restriccion.
+        if not module_allowed(best_module.name, context.age_band, self.policy):
+            return RoutingResult(
+                should_route=False,
+                module_response=None,
+                scores=scores,
+                age_restricted_module=best_module.name,
+            )
+
         # GATE DE AUTORIZACIÓN ELEVADA — no negociable. Si el módulo
         # ganador requiere autorización elevada, handle() NUNCA se
         # invoca sin que el checker confirme explícitamente que la
@@ -199,6 +218,23 @@ class KeywordRouter:
             module_response=response,
             scores=scores,
         )
+
+    def route_to(self, module_name: str, message: str, context: OmniaContext) -> RoutingResult:
+        """Entrega el mensaje a un módulo CONCRETO (comando «/» del desarrollador). Salta solo la puntuación
+        por palabras clave; el gate de edad y el de autorización elevada se aplican igual que en route()."""
+        target = next((m for m in self.modules if m.name == module_name), None)
+        if target is None:
+            return RoutingResult(should_route=False, module_response=None, scores={})
+        if not module_allowed(target.name, context.age_band, self.policy):
+            return RoutingResult(should_route=False, module_response=None, scores={},
+                                 age_restricted_module=target.name)
+        if target.requires_elevated_auth:
+            authorized = bool(self.auth_checker) and self.auth_checker(context)
+            if not authorized:
+                return RoutingResult(should_route=False, module_response=None, scores={target.name: 1.0},
+                                     auth_required_but_missing=True)
+        return RoutingResult(should_route=True, module_response=target.handle(message, context),
+                             scores={target.name: 1.0})
 
     def list_modules(self) -> List[str]:
         """Devuelve los nombres de todos los módulos registrados."""

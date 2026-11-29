@@ -117,6 +117,13 @@ def setup_logging(
         >>> ethics_logger = logging.getLogger('omnia.ethics')
         >>> ethics_logger.warning("Consulta al Fons necesaria")
     """
+    # Consola de Windows (cp1252): evita UnicodeEncodeError con emojis y tildes.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     # Crear directorio de logs
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)

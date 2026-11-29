@@ -32,6 +32,9 @@ black>=23.0.0
 pylint>=2.17.0
 mypy>=1.4.0
 
+# Cifrado en reposo de imágenes de Corporal (AES-256-GCM)
+cryptography>=42.0.0
+
 # OPCIONAL — lematización en español (OmniaMentis funciona sin esto):
 #   pip install spacy
 #   python -m spacy download es_core_news_sm
