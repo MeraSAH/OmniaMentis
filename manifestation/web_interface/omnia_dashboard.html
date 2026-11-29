@@ -1163,6 +1163,10 @@ body::before { display: none; }          /* sin líneas CRT: el cristal pide un 
   display: flex; flex-direction: column; gap: 2px; padding: 6px; background: var(--bg-deep, #0a1220); border: 1px solid var(--border-hot, #1e90ff);
   border-radius: 8px; box-shadow: 0 -6px 24px rgba(0,0,0,.45); }
 .slash-menu[hidden] { display: none; }
+.slash-fmt { display: block; font-size: 11px; opacity: .7; margin-top: 2px; white-space: normal; }
+.slash-hint { position: absolute; left: 18px; right: 18px; bottom: calc(100% - 4px); z-index: 39; padding: 6px 10px; border-radius: 6px;
+  font-size: 11.5px; background: rgba(0,0,0,.72); color: var(--text, #e8f4ff); border: 1px solid rgba(255,255,255,.15); }
+.slash-hint[hidden] { display: none; }
 .slash-item { text-align: left; background: transparent; border: 1px solid transparent; color: var(--text, #e8f4ff); padding: 8px 10px; border-radius: 6px;
   cursor: pointer; font: inherit; border-left: 3px solid var(--mc, #00c8ff); }
 .slash-item:hover, .slash-item:focus-visible { background: rgba(255,255,255,.08); outline: none; border-color: var(--mc, #00c8ff); }
@@ -3096,9 +3100,26 @@ async function modDelete(name) {
 // Al escribir «/» aparece el selector de módulos; al elegir uno se escribe /[Módulo] y sigue tu mensaje.
 // Formato: /[Corporal Verified] hueso púbico 15.2   (de dónde sale la medida + los cm).
 // La interfaz solo ayuda: el servidor vuelve a comprobar que eres desarrollador y que el módulo te permite entrar.
-const SLASH = { menu: null };
+const SLASH = { menu: null, hint: null };
 
 function slashHide() { if (SLASH.menu) SLASH.menu.hidden = true; }
+
+// Una vez elegido el módulo, la estructura de escritura queda visible sobre el campo mientras escribes.
+function slashHint() {
+  const inp = $('chatInput');
+  const m = ACCT.developer ? /^\s*\/\[\s*([^\]\n]{1,60}?)\s*\]/.exec(inp.value) : null;
+  const key = m ? Object.keys(ACCT.slashUsage).find(n => n.toLowerCase() === m[1].toLowerCase()) : null;
+  if (!key) { if (SLASH.hint) SLASH.hint.hidden = true; return; }
+  if (!SLASH.hint) {
+    SLASH.hint = modEl('div', 'slash-hint');
+    SLASH.hint.setAttribute('aria-live', 'polite');
+    inp.parentNode.style.position = 'relative';
+    inp.parentNode.appendChild(SLASH.hint);
+  }
+  const u = ACCT.slashUsage[key];
+  SLASH.hint.textContent = 'Formato: /[' + key + '] ' + u.format + (u.examples && u.examples[0] ? '   ·   Ejemplo: ' + u.examples[0].replace(/^\/\[[^\]]*\]\s*/, '') : '');
+  SLASH.hint.hidden = false;
+}
 
 function slashShow() {
   const inp = $('chatInput');
@@ -3119,24 +3140,26 @@ function slashShow() {
     const b = modEl('button', 'slash-item');
     b.type = 'button';
     b.setAttribute('role', 'option');
-    b.append(modEl('span', 'ico', (MOD_THEME[n] && MOD_THEME[n].ico) || '▦'), modEl('span', '', ' /[' + n + ']'));
+    const u = ACCT.slashUsage[n];
+    b.append(modEl('span', 'ico', (MOD_THEME[n] && MOD_THEME[n].ico) || '▦'), modEl('span', '', ' /[' + n + '] '));
+    if (u && u.format) b.append(modEl('span', 'slash-fmt', u.format));
     b.style.setProperty('--mc', (MOD_THEME[n] && MOD_THEME[n].c) || '#00c8ff');
     b.addEventListener('mousedown', e => e.preventDefault());
-    b.addEventListener('click', () => { inp.value = '/[' + n + '] '; slashHide(); inp.focus(); });
+    b.addEventListener('click', () => { inp.value = '/[' + n + '] '; slashHide(); slashHint(); inp.focus(); });
     SLASH.menu.appendChild(b);
   }
   SLASH.menu.hidden = false;
 }
 
 // ==================== EVENTS ====================
-$('sendBtn').addEventListener('click', send);
-$('chatInput').addEventListener('input', slashShow);
+$('sendBtn').addEventListener('click', () => { send(); slashHint(); });
+$('chatInput').addEventListener('input', () => { slashShow(); slashHint(); });
 $('chatInput').addEventListener('blur', () => setTimeout(slashHide, 150));
 $('modBtn').addEventListener('click', modOpen);
 $('modClose').addEventListener('click', modClose);
 $('chatInput').addEventListener('keydown', e => {
   if (e.key === 'Escape') { slashHide(); return; }
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); slashHide(); send(); }
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); slashHide(); send(); slashHint(); }
 });
 setupVoiceToggle();
 coreInit();
@@ -3151,7 +3174,7 @@ initVoices();
 // TERMS_VERSION de src/core/auth/accounts.py y con la fecha de las páginas legales;
 // si no, el servidor rechaza el registro y pide recargar.
 const TERMS_VERSION = '2026-10-15';
-const ACCT = { me: null, developer: false, view: 'login', busy: false, lockClose: false, opener: null };
+const ACCT = { me: null, developer: false, slashUsage: {}, view: 'login', busy: false, lockClose: false, opener: null };
 const AGE_LABELS = {
   minor: 'Menor (13–14 años)',
   minor_basic: 'Menor (15–17 años)',
@@ -3251,6 +3274,7 @@ function fillProfile() {
 async function refreshAccount() {
   const r = await acctApi('GET', '/api/account/me');
   ACCT.me = (r.ok && r.data.logged_in) ? r.data.profile : null;
+  ACCT.slashUsage = (r.data && r.data.developer === true && r.data.slash_usage && typeof r.data.slash_usage === 'object') ? r.data.slash_usage : {};
   ACCT.developer = !!(ACCT.me && r.data.developer === true);   // solo habilita el selector «/»; el servidor decide de verdad
   renderAccountButton();
   return ACCT.me;

@@ -47,3 +47,29 @@ class TestResolve:
 def test_help_lists_every_module_and_the_format():
     h = slash.help_text(MODS)
     assert all(f"/[{m}]" in h for m in MODS) and "hueso púbico" in h
+
+
+class TestUsage:
+    def test_corporal_usage_matches_the_documented_structure(self):
+        u = slash.usage("Corporal Verified")
+        assert u["format"] == "[hueso púbico, longitud desde la base, perímetro a media altura; medida en cm]"
+        assert all(e.startswith("/[Corporal Verified] ") for e in u["examples"])
+
+    def test_unknown_module_gets_free_text(self):
+        assert slash.usage("Nada") == {"format": "[tu mensaje]", "examples": []}
+
+    def test_help_shows_each_modules_structure_and_examples(self):
+        h = slash.help_text(["Corporal Verified", "NutriVida", "OmniaCore"])
+        assert "/[Corporal Verified] [hueso púbico, longitud desde la base" in h
+        assert "/[OmniaCore] [tu mensaje]" in h and "Ejemplos:" in h
+        assert "/[Corporal Verified] base 14.8" in h
+
+    def test_every_corporal_example_is_a_valid_measure(self):
+        from core.health import intimate
+        for e in slash.usage("Corporal Verified")["examples"]:
+            msg = slash.parse(e).text
+            o, cm = intimate.parse_message(msg)
+            assert intimate.looks_intimate(msg) and o and cm
+
+    def test_usage_map_covers_all(self):
+        assert set(slash.usage_map(["A", "NutriVida"])) == {"A", "NutriVida"}

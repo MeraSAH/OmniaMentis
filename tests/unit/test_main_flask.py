@@ -1787,6 +1787,18 @@ class TestSlashAndSensitiveData:
         assert c.get("/api/account/me").get_json()["developer"] is True
         assert _anon(app).get("/api/account/me").get_json().get("developer") is None
 
+    def test_usage_structure_only_for_developer_and_in_help(self, env):
+        app, _, _, mp = env
+        c = _authed(app)
+        assert "slash_usage" not in c.get("/api/account/me").get_json()
+        c = self._dev(env)
+        u = c.get("/api/account/me").get_json()["slash_usage"]
+        assert u["Corporal Verified"]["format"].startswith("[hueso púbico, longitud desde la base")
+        r = self._say(env, c, "/")
+        assert "perímetro a media altura; medida en cm" in r["response"]
+        r = self._say(env, c, "/[Corporal Verified]")
+        assert "medida en cm" in r["response"] and "Ejemplo: /[Corporal Verified] hueso púbico" in r["response"]
+
     def test_non_developer_is_refused_and_nothing_runs(self, env):
         app, store, _, mp = env
         mp.delenv("OMNIA_DEV_EMAILS", raising=False)

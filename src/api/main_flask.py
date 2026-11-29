@@ -1633,7 +1633,11 @@ def account_me():
     if profile is None:
         session.clear()
         return jsonify({"logged_in": False, "profile": None})
-    return jsonify({"logged_in": True, "profile": profile, "developer": _is_developer(aid)})
+    developer = _is_developer(aid)
+    out = {"logged_in": True, "profile": profile, "developer": developer}
+    if developer:                     # la estructura de escritura de cada «/» solo se le muestra al desarrollador
+        out["slash_usage"] = slash_cmd.usage_map(get_registered_modules())
+    return jsonify(out)
 
 
 @app.put("/api/account/profile")
@@ -2531,7 +2535,9 @@ def _run_slash(user_message: str, user_id: str, sess: Dict[str, Any]) -> Dict[st
     if name is None:
         return reply(f"No existe el módulo «{cmd.module}».\n\n" + slash_cmd.help_text(available))
     if not cmd.text:
-        return reply(f"Escribe el mensaje después del módulo: /[{name}] mensaje", module=name)
+        u = slash_cmd.usage(name)
+        ej = ("\nEjemplo: " + u["examples"][0]) if u["examples"] else ""
+        return reply(f"Escribe el mensaje después del módulo: /[{name}] {u['format']}{ej}", module=name)
     out = route_forced(
         name, cmd.text,
         user_id=user_id,

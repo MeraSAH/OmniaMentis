@@ -21,6 +21,30 @@ _LIST = re.compile(r"^\s*/\s*$")
 
 FORMAT_HELP = "/[Nombre del módulo] mensaje      Ejemplo: /[Corporal Verified] hueso púbico 15.2"
 
+# Estructura de escritura de cada módulo (lo que va después de /[Módulo]). El selector del panel y la ayuda la
+# muestran para no tener que recordarla. Un módulo sin entrada recibe un texto libre.
+USAGE = {
+    "Corporal Verified": {
+        "format": "[hueso púbico, longitud desde la base, perímetro a media altura; medida en cm]",
+        "examples": ["/[Corporal Verified] hueso púbico 15.2", "/[Corporal Verified] base 14.8",
+                     "/[Corporal Verified] perímetro 12.5"],
+    },
+    "NutriVida": {
+        "format": "[sexo, peso en kg, altura en cm, cuello, cintura, brazo, pantorrilla (y cadera si es mujer)]",
+        "examples": ["/[NutriVida] soy hombre, peso 70 kg, mido 175 cm, cuello 38, cintura 85, brazo 32, pantorrilla 36"],
+    },
+}
+DEFAULT_FORMAT = "[tu mensaje]"
+
+
+def usage(name: str) -> dict:
+    """{'format': ..., 'examples': [...]} del módulo; para uno sin definición, el formato libre."""
+    return USAGE.get(name) or {"format": DEFAULT_FORMAT, "examples": []}
+
+
+def usage_map(available: List[str]) -> dict:
+    return {n: usage(n) for n in available}
+
 
 @dataclass(frozen=True)
 class SlashCommand:
@@ -57,5 +81,9 @@ def resolve_module(name: str, available: List[str]) -> Optional[str]:
 
 def help_text(available: List[str]) -> str:
     lines = ["Comandos de desarrollador:", FORMAT_HELP, "", "Módulos disponibles:"]
-    lines += [f"  /[{n}]" for n in available]
+    for n in available:
+        lines.append(f"  /[{n}] {usage(n)['format']}")
+    ex = [e for n in available for e in usage(n)["examples"]]
+    if ex:
+        lines += ["", "Ejemplos:"] + [f"  {e}" for e in ex]
     return "\n".join(lines)
