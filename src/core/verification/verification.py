@@ -39,7 +39,14 @@ REJECT_WINDOW = timedelta(days=30)
 REQUIRED = {"adult": ("id_doc", "face"), "adult_student": ("id_doc", "face", "student_doc")}
 CONSENT_KINDS = ("intimate_measure", "progress_photos")
 CONSENT_TEXT_VERSION = "2026-11-15"        # medida íntima
-PHOTOS_CONSENT_VERSION = "2026-11-16"      # fotos de progreso
+PHOTOS_CONSENT_VERSION = "2026-11-29"      # fotos de progreso (11-29: el administrador puede revisarlas y descartarlas)
+# Motivos con los que el administrador descarta una foto (código → texto que ve la persona). Cerrado: no hay texto libre.
+DISCARD_REASONS = {
+    "no_corresponde": "No parece una foto de progreso corporal.",
+    "ilegible": "La imagen no se distingue (muy oscura, borrosa o cortada).",
+    "inadecuada": "El contenido no es adecuado para este servicio.",
+    "otra": "No cumple las condiciones de uso de las fotos.",
+}
 _CONSENT_VERSIONS = {"intimate_measure": CONSENT_TEXT_VERSION, "progress_photos": PHOTOS_CONSENT_VERSION}
 MAX_PHOTOS = 24
 PHOTO_NOTE_MAX = 100
@@ -193,6 +200,13 @@ class VerificationStore:
             c.execute("""CREATE TABLE IF NOT EXISTS photos(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, fname TEXT NOT NULL,
                 ext TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)""")
+            try:
+                c.execute("ALTER TABLE photos ADD COLUMN reviewed_at TEXT")
+            except sqlite3.OperationalError:
+                pass
+            c.execute("""CREATE TABLE IF NOT EXISTS photo_discards(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, reason TEXT NOT NULL,
+                created_at TEXT NOT NULL, decided_by TEXT NOT NULL)""")
             c.execute("""CREATE TABLE IF NOT EXISTS consents(
                 account_id TEXT NOT NULL, kind TEXT NOT NULL, text_version TEXT NOT NULL, granted_at TEXT NOT NULL,
                 PRIMARY KEY(account_id, kind))""")
@@ -347,6 +361,7 @@ class VerificationStore:
                 if self._photo_blobs.delete(ph["fname"]):
                     removed += 1
             c.execute("DELETE FROM photos WHERE account_id=?", (account_id,))
+            c.execute("DELETE FROM photo_discards WHERE account_id=?", (account_id,))
         return removed
 
     # ------------------------------------------------------------------ acceso
@@ -452,3 +467,77 @@ class VerificationStore:
             self._photo_blobs.delete(row["fname"])
             c.execute("DELETE FROM photos WHERE id=?", (photo_id,))
         return True
+
+    # ------------------------------------------------------------------ moderación de fotos (solo el administrador)
+    # El administrador solo ve fotos de cuentas con verificación vigente Y el consentimiento actual de fotos (el que
+    # declara esta revisión). Sin eso, la foto es invisible para él (fail-closed). No se le da el id de cuenta.
+    _VISIBLE = ("FROM photos p JOIN consents k ON k.account_id=p.account_id AND k.kind='progress_photos' "
+                "AND k.text_version=?")
+
+    def _admin_visible(self, c, photo_id: int, now: Optional[datetime] = None):
+        row = c.execute("SELECT p.id,p.account_id,p.fname,p.ext,p.note,p.created_at,p.reviewed_at " + self._VISIBLE +
+                        " WHERE p.id=?", (PHOTOS_CONSENT_VERSION, photo_id)).fetchone()
+        if row and self.access_level(row["account_id"], now) != "none":
+            return row
+        return None
+
+    def moderation_queue(self, limit: int = 100, now: Optional[datetime] = None) -> List[Dict]:
+        """Fotos visibles para moderar: primero las no revisadas, de la más antigua a la más nueva."""
+        limit = max(1, min(int(limit), 500))
+        with self._conn() as c:
+            ids = [r["id"] for r in c.execute(
+                "SELECT p.id " + self._VISIBLE + " ORDER BY (p.reviewed_at IS NOT NULL), p.id LIMIT ?",
+                (PHOTOS_CONSENT_VERSION, limit * 2)).fetchall()]
+            out = []
+            for pid in ids:
+                row = self._admin_visible(c, pid, now)
+                if row:
+                    out.append({"id": row["id"], "note": row["note"], "created_at": row["created_at"],
+                                "reviewed": row["reviewed_at"] is not None})
+                if len(out) >= limit:
+                    break
+        return out
+
+    def read_photo_for_moderation(self, photo_id: int, now: Optional[datetime] = None) -> Tuple[bytes, str]:
+        with self._conn() as c:
+            row = self._admin_visible(c, photo_id, now)
+        if not row:
+            raise VerificationError("Foto no encontrada.")
+        try:
+            return self._photo_blobs.get(row["fname"]), row["ext"]
+        except BlobStoreError:
+            raise VerificationError("Foto no encontrada.")
+
+    def mark_photo_reviewed(self, photo_id: int, operator: str, now: Optional[datetime] = None) -> bool:
+        with self._lock, self._conn() as c:
+            if not self._admin_visible(c, photo_id, now):
+                return False
+            c.execute("UPDATE photos SET reviewed_at=? WHERE id=?", (_iso(_utc(now)), photo_id))
+        return True
+
+    def discard_photo(self, photo_id: int, operator: str, reason: str, now: Optional[datetime] = None) -> bool:
+        """Borra la foto (archivo y fila) y deja un aviso con el motivo para su dueña/o. Motivo fuera de la lista = error."""
+        if reason not in DISCARD_REASONS:
+            raise VerificationError("Motivo de descarte no válido.")
+        with self._lock, self._conn() as c:
+            row = self._admin_visible(c, photo_id, now)
+            if not row:
+                return False
+            self._photo_blobs.delete(row["fname"])
+            c.execute("DELETE FROM photos WHERE id=?", (photo_id,))
+            c.execute("INSERT INTO photo_discards(account_id,reason,created_at,decided_by) VALUES(?,?,?,?)",
+                      (row["account_id"], reason, _iso(_utc(now)), str(operator)[:60]))
+        return True
+
+    def list_discards(self, account_id: str) -> List[Dict]:
+        """Avisos de fotos descartadas (solo el motivo y la fecha; nunca quién las revisó)."""
+        with self._conn() as c:
+            rows = c.execute("SELECT id,reason,created_at FROM photo_discards WHERE account_id=? ORDER BY id",
+                             (account_id,)).fetchall()
+        return [{"id": r["id"], "reason": r["reason"], "message": DISCARD_REASONS.get(r["reason"], DISCARD_REASONS["otra"]),
+                 "created_at": r["created_at"]} for r in rows]
+
+    def dismiss_discard(self, account_id: str, notice_id: int) -> bool:
+        with self._lock, self._conn() as c:
+            cur = c.execute("DELETE FROM photo_discards WHERE id=? AND account_id=?", (notice_id, account_id))
+        return cur.rowcount > 0

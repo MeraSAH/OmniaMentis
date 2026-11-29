@@ -28,7 +28,8 @@ from typing import Any, Dict, List, Union
 logger = logging.getLogger(__name__)
 
 EVENTS = frozenset({"login_ok", "login_fail", "login_blocked", "decision", "token_rejected", "remote_blocked",
-                    "verification_view", "verification_approved", "verification_rejected"})
+                    "verification_view", "verification_approved", "verification_rejected",
+                    "photo_view", "photo_reviewed", "photo_discarded"})
 MAX_FIELD_CHARS = 200
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 MAX_READ = 200

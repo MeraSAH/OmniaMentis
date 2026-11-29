@@ -37,7 +37,7 @@ longitud 3–30 cm, perímetro 5–25 cm. Retirar el consentimiento detiene el u
 se pueden borrar con «Borrar los datos de este módulo».
 
 ## Fotos de progreso (opcional)
-Consentimiento propio. Privadas: solo las ve su dueña/o (el panel del Fons no tiene ninguna ruta a ellas).
+Consentimiento propio (texto versión 2026-11-29). Cifradas; las ve su dueña/o y, para moderar, el administrador (ver «Moderación de fotos»).
 JPG o PNG, hasta 5 MB y 24 por cuenta. Se les quitan los metadatos (EXIF/GPS, comentarios, texto). Se borran una a una
 o con la cuenta. Carpeta: `data/progress_photos/` (permisos privados, sin cifrar; ya está en `.gitignore`).
 
@@ -75,14 +75,19 @@ Los archivos que hubieran quedado sin cifrar se cifran solos al arrancar.
 
 **Respaldos**: excluye `.env` del mismo respaldo que `data/`; si van juntos, el cifrado no protege nada.
 
-## Diseño futuro: base de datos y moderación por el administrador
+## Moderación de fotos de progreso (administrador)
+Desde el panel Fons (`fons_panel.html`, solo este equipo) → **fotos de progreso (moderación)**:
+- Ves cada foto **sin saber de quién es**. Opciones: **CONSERVAR** (queda marcada como revisada) o **DESCARTAR** con un motivo
+  de lista cerrada (`no_corresponde`, `ilegible`, `inadecuada`, `otra`). Al descartar, la foto se borra del disco y la persona ve
+  un aviso con el motivo (nunca quién la revisó) que puede cerrar con «Entendido».
+- Solo se ven fotos de cuentas **verificadas** y con el consentimiento **vigente** (versión 2026-11-29). Si la persona retira el
+  consentimiento o su verificación vence, la foto desaparece de tu cola. Los consentimientos anteriores (2026-11-16) dejan de valer:
+  cada persona debe aceptar de nuevo el texto que declara la revisión.
+- Cada vista, conservación y descarte queda en `data/fons_audit.jsonl` (`photo_view`, `photo_reviewed`, `photo_discarded`).
+- La persona puede borrar sus fotos cuando quiera; todo se borra al eliminar la cuenta (fotos y avisos).
+- Antes de abrirlo a usuarios reales conviene que el abogado revise el texto de consentimiento y el Anexo A de `legal/privacidad.html`.
 
-El acceso a las imágenes pasa por la interfaz `BlobStore` (`put/get/delete/exists/names`)
-en `src/core/storage/blob_store.py`, de modo que se puede sustituir por una base de datos
-o almacenamiento remoto sin tocar el resto. Para que el administrador pueda descartar
-imágenes inadecuadas:
-- Subir `PHOTOS_CONSENT_VERSION` (obliga a re-consentir con el nuevo texto que declara la revisión).
-- Ruta solo-local en el panel Fons para listar/descartar fotos de progreso, con evento de auditoría.
-- El usuario conserva siempre el derecho de ver y borrar las suyas.
-- Actualizar el Anexo A de `legal/privacidad.html`.
-Hasta hacerlo, las fotos de progreso son privadas del usuario y el administrador NO puede verlas.
+## Diseño futuro: base de datos
+El acceso a las imágenes pasa por la interfaz `BlobStore` (`put/get/delete/exists/names`) en `src/core/storage/blob_store.py`,
+de modo que se puede sustituir por una base de datos o almacenamiento remoto sin tocar el resto (las reglas de quién ve qué
+están en `VerificationStore` y `main_flask.py`, no en el almacenamiento).

@@ -257,7 +257,7 @@ from router.integration import route_or_none, route_forced, get_registered_modul
 from router import slash as slash_cmd
 from core.verification.verification import (VerificationStore, VerificationError, CONSENT_TEXT_VERSION,
                                             MAX_IMAGE_BYTES, DOCS_CONSENT_VERSION, PHOTOS_CONSENT_VERSION,
-                                            MAX_PHOTOS, REQUIRED as _VERIF_REQUIRED)
+                                            MAX_PHOTOS, DISCARD_REASONS, REQUIRED as _VERIF_REQUIRED)
 from core.storage.blob_store import EncryptedFileBlobStore, BlobStoreError, parse_key
 from core.health import intimate as _intimate
 from core.health.nutrition import InvalidMeasure as _InvalidMeasure
@@ -1873,9 +1873,12 @@ DOCS_CONSENT_TEXT = (
 
 
 PHOTOS_CONSENT_TEXT = (
-    "Las fotos de progreso son opcionales. Se guardan privadas en tu cuenta: solo tú puedes verlas; el panel de "
-    "revisión no las muestra. Quitamos los metadatos de la imagen (ubicación, fecha, dispositivo). Puedes borrar "
-    "cada foto cuando quieras y todas se borran si eliminas tu cuenta. Puedes retirar este consentimiento."
+    "Las fotos de progreso son opcionales. Se guardan cifradas en tu cuenta y las ves tú. Para mantener el servicio "
+    "seguro, el administrador de OmniaMentis puede revisarlas desde su propio equipo y descartar las que no sean fotos "
+    "de progreso corporal o no sean adecuadas; si descarta una, la borramos y te avisamos del motivo. Nadie más puede "
+    "verlas, y cada revisión queda registrada. Quitamos los metadatos de la imagen (ubicación, fecha, dispositivo). "
+    "Puedes borrar cada foto cuando quieras, retirar este consentimiento (el administrador deja de poder verlas y "
+    "tú tampoco las ves) y todas se borran si eliminas tu cuenta."
 )
 
 
@@ -2037,7 +2040,8 @@ def corporal_photos_list():
     if not store.has_consent(aid, "progress_photos"):
         return jsonify({"photos": [], "consent": False})
     resp = jsonify({"photos": [{"id": p["id"], "note": p["note"], "created_at": p["created_at"]}
-                               for p in store.list_photos(aid)], "consent": True})
+                               for p in store.list_photos(aid)], "consent": True,
+                    "discarded": store.list_discards(aid)})
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -2165,6 +2169,84 @@ def fons_verification_reject(vid: int):
     store.reject(vid, operator, reason)
     _fons_audit.record("verification_rejected", operator, verification_id=vid)
     return jsonify({"id": vid, "status": "rejected"})
+
+
+@app.delete("/api/corporal/photo-notices/<int:notice_id>")
+def corporal_photo_notice_dismiss(notice_id: int):
+    """La persona descarta el aviso de una foto que el administrador descartó."""
+    aid, store, err = _verification_context()
+    if err:
+        return err
+    limited = _rate_limited("photo_upload")
+    if limited:
+        return limited
+    if not store.dismiss_discard(aid, notice_id):
+        return jsonify({"error": "not_found"}), 404
+    return jsonify({"dismissed": True})
+
+
+# --- Panel del Fons: moderación de fotos de progreso (solo local + sesión del Fons) ---
+# Solo se ven las de cuentas verificadas con el consentimiento ACTUAL; no se muestra a quién pertenecen.
+
+@app.get("/api/fons/photos")
+@require_fons_auth
+def fons_photos():
+    store = _shared.get("verification")
+    if store is None:
+        return jsonify({"error": "verification_unavailable"}), 503
+    items = store.moderation_queue()
+    resp = jsonify({"photos": items, "pending": sum(1 for i in items if not i["reviewed"]),
+                    "reasons": DISCARD_REASONS})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/fons/photos/<int:photo_id>/image")
+@require_fons_auth
+def fons_photo_image(photo_id: int):
+    store = _shared.get("verification")
+    if store is None:
+        return jsonify({"error": "not_found"}), 404
+    try:
+        data, ext = store.read_photo_for_moderation(photo_id)
+    except (VerificationError, OSError):
+        return jsonify({"error": "not_found"}), 404
+    _fons_audit.record("photo_view", getattr(g, "fons_operator", ""), photo_id=photo_id)
+    resp = Response(data, mimetype=_IMAGE_MIME[ext])
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'"
+    return resp
+
+
+@app.post("/api/fons/photos/<int:photo_id>/keep")
+@require_fons_auth
+def fons_photo_keep(photo_id: int):
+    store = _shared.get("verification")
+    if store is None:
+        return jsonify({"error": "verification_unavailable"}), 503
+    operator = getattr(g, "fons_operator", "")
+    if not store.mark_photo_reviewed(photo_id, operator):
+        return jsonify({"error": "not_found"}), 404
+    _fons_audit.record("photo_reviewed", operator, photo_id=photo_id)
+    return jsonify({"id": photo_id, "status": "kept"})
+
+
+@app.post("/api/fons/photos/<int:photo_id>/discard")
+@require_fons_auth
+def fons_photo_discard(photo_id: int):
+    store = _shared.get("verification")
+    if store is None:
+        return jsonify({"error": "verification_unavailable"}), 503
+    body = request.get_json(silent=True)
+    reason = body.get("reason") if isinstance(body, dict) and isinstance(body.get("reason"), str) else ""
+    if reason not in DISCARD_REASONS:
+        return jsonify({"error": "invalid_reason", "reasons": sorted(DISCARD_REASONS)}), 400
+    operator = getattr(g, "fons_operator", "")
+    if not store.discard_photo(photo_id, operator, reason):
+        return jsonify({"error": "not_found"}), 404
+    _fons_audit.record("photo_discarded", operator, photo_id=photo_id, reason=reason)
+    return jsonify({"id": photo_id, "status": "discarded"})
 
 
 # ==================== OMNIAFORGE: REVISIÓN DE CÓDIGO (2026-10-20) ====================

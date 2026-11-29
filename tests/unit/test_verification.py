@@ -466,3 +466,96 @@ class TestEncryptedStore:
         with pytest.raises(sqlite3.OperationalError):
             evs.submit("a", "adult", date(1990, 1, 1), ADULT_IMGS, T0)
         assert os.listdir(evs._dir) == []
+
+
+# ---------------------------------------------------------------------------
+# Moderación de fotos de progreso (administrador)
+# ---------------------------------------------------------------------------
+from core.verification.verification import DISCARD_REASONS
+
+
+def _user_photo(store, aid="a", t=T0):
+    vid = store.submit(aid, "adult", date(1990, 1, 1), ADULT_IMGS, t)
+    store.approve(vid, "s", t)
+    store.grant_consent(aid, "progress_photos", PHOTOS_CONSENT_VERSION, t)
+    return store.add_photo(aid, real_jpeg(), "n", t)
+
+
+class TestPhotoModeration:
+    def test_queue_hides_owner_and_orders_unreviewed_first(self, vs):
+        p1, p2 = _user_photo(vs, "a"), _user_photo(vs, "b")
+        assert vs.mark_photo_reviewed(p1, "ana", T0) is True
+        q = vs.moderation_queue(now=T0)
+        assert [x["id"] for x in q] == [p2, p1] and q[1]["reviewed"] is True
+        assert all(set(x) == {"id", "note", "created_at", "reviewed"} for x in q)
+
+    def test_old_consent_version_makes_photo_invisible(self, vs):
+        pid = _user_photo(vs)
+        vs.grant_consent("a", "progress_photos", PHOTOS_CONSENT_VERSION, T0)
+        import sqlite3
+        c = sqlite3.connect(vs._db_path); c.execute("UPDATE consents SET text_version='2026-11-16'"); c.commit(); c.close()
+        assert vs.moderation_queue(now=T0) == []
+        with pytest.raises(VerificationError):
+            vs.read_photo_for_moderation(pid, T0)
+        assert vs.discard_photo(pid, "ana", "otra", T0) is False and vs.mark_photo_reviewed(pid, "ana", T0) is False
+
+    def test_revoked_consent_or_expired_verification_hides(self, vs):
+        pid = _user_photo(vs)
+        vs.revoke_consent("a", "progress_photos")
+        assert vs.moderation_queue(now=T0) == []
+        vs.grant_consent("a", "progress_photos", PHOTOS_CONSENT_VERSION, T0)
+        assert [x["id"] for x in vs.moderation_queue(now=T0)] == [pid]
+        import sqlite3
+        c = sqlite3.connect(vs._db_path); c.execute("UPDATE verifications SET status='rejected'"); c.commit(); c.close()
+        assert vs.moderation_queue(now=T0) == []
+
+    def test_read_returns_clean_bytes(self, vs):
+        pid = _user_photo(vs)
+        assert vs.read_photo_for_moderation(pid, T0) == (real_jpeg(with_meta=False), "jpg")
+        with pytest.raises(VerificationError):
+            vs.read_photo_for_moderation(9999, T0)
+
+    def test_discard_removes_file_and_leaves_notice_without_reviewer(self, vs):
+        pid = _user_photo(vs)
+        assert os.listdir(vs._photos_dir)
+        assert vs.discard_photo(pid, "ana", "inadecuada", T0) is True
+        assert os.listdir(vs._photos_dir) == [] and vs.list_photos("a") == []
+        n = vs.list_discards("a")
+        assert len(n) == 1 and n[0]["reason"] == "inadecuada" and n[0]["message"] == DISCARD_REASONS["inadecuada"]
+        assert "ana" not in str(n) and vs.list_discards("b") == []
+        assert vs.discard_photo(pid, "ana", "inadecuada", T0) is False        # ya no existe
+
+    @pytest.mark.parametrize("bad", ["", "libre", None, "OTRA", 5])
+    def test_discard_reason_must_be_from_the_list(self, vs, bad):
+        pid = _user_photo(vs)
+        with pytest.raises(VerificationError):
+            vs.discard_photo(pid, "ana", bad, T0)
+        assert len(vs.list_photos("a")) == 1 and os.listdir(vs._photos_dir)
+
+    def test_dismiss_only_own_notice(self, vs):
+        pid = _user_photo(vs)
+        vs.discard_photo(pid, "ana", "otra", T0)
+        nid = vs.list_discards("a")[0]["id"]
+        assert vs.dismiss_discard("b", nid) is False and len(vs.list_discards("a")) == 1
+        assert vs.dismiss_discard("a", nid) is True and vs.list_discards("a") == []
+
+    def test_account_delete_removes_notices(self, vs):
+        pid = _user_photo(vs)
+        vs.discard_photo(pid, "ana", "otra", T0)
+        vs.delete_account_data("a")
+        assert vs.list_discards("a") == []
+
+    def test_works_with_encrypted_blobs(self, evs):
+        pid = _user_photo(evs)
+        assert evs.read_photo_for_moderation(pid, T0)[1] == "jpg"
+        assert evs.discard_photo(pid, "ana", "ilegible", T0) and os.listdir(evs._photos_dir) == []
+
+    def test_old_database_without_new_columns_is_migrated(self, tmp_path):
+        import sqlite3
+        db = str(tmp_path / "old.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE photos(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, fname TEXT NOT NULL, "
+                  "ext TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")
+        c.commit(); c.close()
+        s = VerificationStore(db, str(tmp_path / "f"), str(tmp_path / "p"))
+        assert s.moderation_queue(now=T0) == [] and s.list_discards("x") == []

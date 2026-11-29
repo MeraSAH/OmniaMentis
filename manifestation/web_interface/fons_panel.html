@@ -438,6 +438,15 @@ html, body {
     <div id="verifList">
       <div class="empty-state"><div class="big">⏳</div><div>Cargando verificaciones...</div></div>
     </div>
+
+    <div class="section-title" style="margin-top:26px;">
+      <span>fotos de progreso (moderación)</span>
+      <span class="pending-count" id="photoCount">0</span>
+    </div>
+    <p style="font-size:12px;opacity:.7;margin:0 0 8px;">Solo fotos de cuentas verificadas con el consentimiento vigente. No se muestra de quién son. Cada vista queda en la bitácora.</p>
+    <div id="photoList">
+      <div class="empty-state"><div class="big">⏳</div><div>Cargando fotos...</div></div>
+    </div>
   </section>
 
   <aside class="side-panel">
@@ -804,11 +813,90 @@ async function loadVerifications() {
   }
 }
 
+// ==================== FOTOS DE PROGRESO (MODERACIÓN) ====================
+let photoKey = null;
+let photoUrls = [];
+let photoReasons = {};
+
+function photoClear() {
+  photoUrls.forEach(u => URL.revokeObjectURL(u));
+  photoUrls = [];
+  $('photoList').textContent = '';
+}
+
+async function photoDecide(id, action, reason) {
+  try {
+    const r = await fonsFetch(`/api/fons/photos/${id}/${action}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reason ? { reason } : {})
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    syslog(`Foto ${id} → ${action === 'keep' ? 'CONSERVADA' : 'DESCARTADA'}`, 'ok');
+    photoKey = null;
+    await loadPhotos();
+  } catch (e) {
+    syslog(`Error en foto ${id}: ${e.message}`, 'err');
+  }
+}
+
+function photoCard(it) {
+  const card = document.createElement('div');
+  card.className = 'consultation-card risk-low';
+  const head = document.createElement('div');
+  const strong = document.createElement('strong');
+  strong.textContent = `Foto #${it.id}${it.reviewed ? ' · revisada' : ''}`;
+  head.appendChild(strong);
+  const img = document.createElement('img');
+  img.alt = 'Foto de progreso'; img.style.cssText = 'max-width:220px;max-height:260px;display:block;margin:8px 0;border-radius:6px;';
+  fonsFetch(`/api/fons/photos/${it.id}/image`)
+    .then(r => r.ok ? r.blob() : Promise.reject(new Error('HTTP ' + r.status)))
+    .then(b => { const u = URL.createObjectURL(b); photoUrls.push(u); img.src = u; })
+    .catch(() => { img.alt = 'No se pudo cargar'; });
+  const note = document.createElement('div');
+  note.style.cssText = 'font-size:12px;opacity:.75;';
+  note.textContent = (it.note ? it.note + ' · ' : '') + new Date(it.created_at).toLocaleDateString();
+  const sel = document.createElement('select');
+  for (const [code, text] of Object.entries(photoReasons)) {
+    const o = document.createElement('option'); o.value = code; o.textContent = text; sel.appendChild(o);
+  }
+  const keep = document.createElement('button'); keep.type = 'button'; keep.textContent = 'CONSERVAR';
+  const bad = document.createElement('button'); bad.type = 'button'; bad.textContent = 'DESCARTAR';
+  keep.addEventListener('click', () => photoDecide(it.id, 'keep'));
+  bad.addEventListener('click', () => { if (confirm(`¿Descartar la foto #${it.id}? Se borra y la persona verá el motivo.`)) photoDecide(it.id, 'discard', sel.value); });
+  const row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;';
+  row.append(keep, sel, bad);
+  card.append(head, img, note, row);
+  return card;
+}
+
+async function loadPhotos() {
+  try {
+    const r = await fonsFetch('/api/fons/photos');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    photoReasons = d.reasons || {};
+    const items = d.photos || [];
+    $('photoCount').textContent = d.pending || 0;
+    const key = items.map(i => i.id + (i.reviewed ? 'r' : 'n')).join(',');
+    if (key === photoKey) return;          // sin cambios: no recargar imágenes (cada vista queda en la bitácora)
+    photoKey = key;
+    photoClear();
+    if (!items.length) { $('photoList').appendChild(verifEmpty('✅', 'No hay fotos para revisar')); return; }
+    items.forEach(it => $('photoList').appendChild(photoCard(it)));
+  } catch (e) {
+    photoKey = null;
+    syslog(`Error cargando fotos: ${e.message}`, 'err');
+    photoClear();
+    $('photoList').appendChild(verifEmpty('⚠', 'No se pudo cargar'));
+  }
+}
+
 // ==================== BOOT ====================
 async function refreshAll() {
   await checkFonsStatus();
   await loadQueue();
   await loadVerifications();
+  await loadPhotos();
 }
 
 refreshAll();

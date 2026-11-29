@@ -1726,6 +1726,96 @@ class TestCorporalVerification:
         r = c.delete("/api/account", json={"password": "ClaveSegura#2026"})
         assert r.status_code == 200, r.get_json()
         assert os.listdir(tmp / "vf") == [] and store.list_pending() == []
+    # ---- moderación de fotos de progreso por el administrador (11-29)
+    def _user_with_photo(self, app, store):
+        c = _authed(app)
+        r = self._submit(c)
+        assert r.status_code == 201
+        self._approve_first(app)
+        from core.verification.verification import PHOTOS_CONSENT_VERSION
+        assert c.post("/api/corporal/consent", json={"version": PHOTOS_CONSENT_VERSION, "kind": "progress_photos"}).status_code == 200
+        r = c.post("/api/corporal/progress-photos", content_type="multipart/form-data",
+                   data={"photo": (io.BytesIO(_jpeg_exif()), "a.jpg"), "note": "semana 1"})
+        assert r.status_code == 201
+        return c, r.get_json()["id"]
+
+    def test_moderation_routes_need_fons_session(self, env):
+        app, store, _ = env
+        a = app.app.test_client()
+        for method, url in (("get", "/api/fons/photos"), ("get", "/api/fons/photos/1/image"),
+                            ("post", "/api/fons/photos/1/keep"), ("post", "/api/fons/photos/1/discard")):
+            assert getattr(a, method)(url).status_code == 401
+        c, pid = self._user_with_photo(app, store)                # la persona tampoco entra por esas rutas
+        assert c.get("/api/fons/photos").status_code == 401
+
+    def test_admin_sees_photo_without_owner_and_view_is_audited(self, env):
+        app, store, tmp = env
+        c, pid = self._user_with_photo(app, store)
+        tok = self._token(app)
+        f = app.app.test_client()
+        q = f.get("/api/fons/photos", headers=tok).get_json()
+        assert q["pending"] == 1 and q["photos"] == [{"id": pid, "note": "semana 1", "created_at": q["photos"][0]["created_at"], "reviewed": False}]
+        assert "otra" in q["reasons"]
+        img = f.get(f"/api/fons/photos/{pid}/image", headers=tok)
+        assert img.status_code == 200 and img.mimetype == "image/jpeg" and "no-store" in img.headers["Cache-Control"]
+        log = (tmp / "audit.jsonl").read_text(encoding="utf-8")
+        assert "photo_view" in log and f'"photo_id":{pid}' in log
+
+    def test_keep_marks_reviewed_and_sends_it_to_the_end(self, env):
+        app, store, _ = env
+        c, pid = self._user_with_photo(app, store)
+        tok = self._token(app)
+        f = app.app.test_client()
+        assert f.post(f"/api/fons/photos/{pid}/keep", headers=tok).status_code == 200
+        q = f.get("/api/fons/photos", headers=tok).get_json()
+        assert q["pending"] == 0 and q["photos"][0]["reviewed"] is True
+        assert f.post("/api/fons/photos/999/keep", headers=tok).status_code == 404
+        assert c.get(f"/api/corporal/progress-photos/{pid}").status_code == 200      # sigue siendo suya
+
+    def test_discard_deletes_file_and_user_sees_reason_then_dismisses(self, env):
+        app, store, tmp = env
+        c, pid = self._user_with_photo(app, store)
+        tok = self._token(app)
+        f = app.app.test_client()
+        assert f.post(f"/api/fons/photos/{pid}/discard", headers=tok, json={"reason": "texto libre"}).status_code == 400
+        assert f.post(f"/api/fons/photos/{pid}/discard", headers=tok, json={}).status_code == 400
+        assert os.listdir(store._photos_dir)
+        assert f.post(f"/api/fons/photos/{pid}/discard", headers=tok, json={"reason": "ilegible"}).status_code == 200
+        assert os.listdir(store._photos_dir) == []
+        assert f.get(f"/api/fons/photos/{pid}/image", headers=tok).status_code == 404
+        assert f.post(f"/api/fons/photos/{pid}/discard", headers=tok, json={"reason": "ilegible"}).status_code == 404
+        lst = c.get("/api/corporal/progress-photos").get_json()
+        assert lst["photos"] == [] and len(lst["discarded"]) == 1
+        n = lst["discarded"][0]
+        assert n["reason"] == "ilegible" and "distingue" in n["message"] and "decided_by" not in n and "ana" not in str(n)
+        assert "photo_discarded" in (tmp / "audit.jsonl").read_text(encoding="utf-8")
+        other = _authed(app)
+        assert other.delete(f"/api/corporal/photo-notices/{n['id']}").status_code in (403, 404)
+        assert c.delete(f"/api/corporal/photo-notices/{n['id']}").status_code == 200
+        assert c.get("/api/corporal/progress-photos").get_json()["discarded"] == []
+        assert c.delete(f"/api/corporal/photo-notices/{n['id']}").status_code == 404
+
+    def test_revoked_or_old_consent_hides_photo_from_admin(self, env):
+        app, store, _ = env
+        c, pid = self._user_with_photo(app, store)
+        tok = self._token(app)
+        f = app.app.test_client()
+        assert c.delete("/api/corporal/consent?kind=progress_photos").status_code == 200
+        assert f.get("/api/fons/photos", headers=tok).get_json()["photos"] == []
+        assert f.get(f"/api/fons/photos/{pid}/image", headers=tok).status_code == 404
+        assert f.post(f"/api/fons/photos/{pid}/discard", headers=tok, json={"reason": "otra"}).status_code == 404
+        assert f.post(f"/api/fons/photos/{pid}/keep", headers=tok).status_code == 404
+
+    def test_account_delete_removes_discard_notices(self, env):
+        app, store, _ = env
+        c, pid = self._user_with_photo(app, store)
+        tok = self._token(app)
+        app.app.test_client().post(f"/api/fons/photos/{pid}/discard", headers=tok, json={"reason": "otra"})
+        uid = c.get("/api/account/me").get_json()["profile"]["user_id"]
+        assert store.list_discards(uid)
+        app._account_rate.clear()
+        assert c.delete("/api/account", json={"password": "ClaveSegura#2026"}).status_code == 200
+        assert store.list_discards(uid) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1739,6 +1829,7 @@ def _jpeg_exif():
     seg = lambda m, p: bytes([0xFF, m]) + _struct.pack(">H", len(p) + 2) + p
     return (b"\xff\xd8" + seg(0xE1, b"Exif\x00\x00GPS-SECRETO") + seg(0xDB, b"\x00" + bytes(64)) +
             seg(0xDA, b"\x01\x01\x00\x00\x3f\x00") + b"\x12\x34" + b"\xff\xd9")
+
 
 
 class TestSlashAndSensitiveData:
@@ -1900,7 +1991,7 @@ class TestSlashAndSensitiveData:
         self._verify(env, c, consent=())
         assert self._photo(c).status_code == 400                       # sin consentimiento
         v = c.get("/api/corporal/verification").get_json()
-        assert v["progress_photos_consent"] is False and "solo tú" in v["photos_consent_text"]
+        assert v["progress_photos_consent"] is False and "administrador" in v["photos_consent_text"] and "descartar" in v["photos_consent_text"]
         assert c.post("/api/corporal/consent", json={"version": "vieja", "kind": "progress_photos"}).status_code == 400
         r = c.post("/api/corporal/consent", json={"version": v["photos_consent_version"], "kind": "progress_photos"})
         assert r.get_json()["progress_photos_consent"] is True and r.get_json()["intimate_measure_consent"] is False

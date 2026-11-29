@@ -3045,12 +3045,19 @@ async function corporalPhotos(box, st) {
   const grid = modEl('div', 'photo-grid');
   const off = modEl('button', 'mod-btn danger', 'Retirar mi consentimiento de fotos'); off.type = 'button';
   off.addEventListener('click', () => { off.disabled = true; consent(false); });
-  sec.append(modEl('p', 'mod-sub', 'JPG o PNG, hasta 5 MB y ' + (st.max_photos || 24) + ' fotos. Quitamos la ubicación y demás metadatos.'), form, msg, grid, off);
+  sec.append(modEl('p', 'mod-sub', 'JPG o PNG, hasta 5 MB y ' + (st.max_photos || 24) + ' fotos. Quitamos la ubicación y demás metadatos. El administrador puede revisarlas y descartar las inadecuadas.'), form, msg, grid, off);
   async function load() {
     const r = await modApi('/api/corporal/progress-photos');
     grid.textContent = '';
     CORP_URLS.forEach(u => URL.revokeObjectURL(u)); CORP_URLS = [];
     const photos = (r.ok && r.data && Array.isArray(r.data.photos)) ? r.data.photos : [];
+    const notices = (r.ok && r.data && Array.isArray(r.data.discarded)) ? r.data.discarded : [];
+    for (const n of notices) {
+      const box2 = modEl('div', 'mod-sub', 'Se descartó una foto tuya (' + new Date(n.created_at).toLocaleDateString() + '): ' + (n.message || '') + ' ');
+      const ok2 = modEl('button', 'mod-btn', 'Entendido'); ok2.type = 'button';
+      ok2.addEventListener('click', async () => { ok2.disabled = true; await modApi('/api/corporal/photo-notices/' + n.id, { method: 'DELETE' }); load(); });
+      box2.appendChild(ok2); grid.appendChild(box2);
+    }
     if (!photos.length) grid.appendChild(modEl('p', 'mod-sub', 'Todavía no hay fotos.'));
     for (const ph of photos) {
       const fig = modEl('figure');
